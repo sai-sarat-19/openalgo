@@ -76,6 +76,12 @@ const tools = [
     href: '/oiprofile',
     color: 'bg-orange-500',
   },
+  {
+    title: 'Tick Data',
+    description: 'Record and store live tick data for selected instruments with configurable retention',
+    href: '/tick-data',
+    color: 'bg-sky-500',
+  },
 ]
 
 export default function Tools() {

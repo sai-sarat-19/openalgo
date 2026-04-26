@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "gitnexus-http": {
+      "url": "http://127.0.0.1:4747/api/mcp"
+    }
+  }
+}

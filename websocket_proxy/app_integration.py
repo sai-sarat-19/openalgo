@@ -148,11 +148,12 @@ def start_websocket_server():
 
     def run_websocket_server():
         """Run the WebSocket server in an event loop"""
-        global _websocket_proxy_instance
+        global _websocket_proxy_instance, _proxy_event_loop
         loop = None
         try:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+            _proxy_event_loop = loop
 
             # Import here to avoid circular imports
             import os
@@ -217,6 +218,95 @@ def start_websocket_server():
 
     logger.debug("WebSocket proxy server thread started")
     return _websocket_thread
+
+
+def get_websocket_proxy():
+    """Return the running WebSocketProxy instance (or None)."""
+    return _websocket_proxy_instance
+
+
+def request_broker_subscribe(symbols: list[dict]) -> dict:
+    """
+    Ask the WebSocket proxy to subscribe symbols through the broker adapter.
+    Safe to call from any thread (Flask, APScheduler, etc.).
+
+    Resolves the user/broker in the calling thread (Flask app context) and
+    dispatches the actual adapter work to the proxy's asyncio loop.
+
+    Args:
+        symbols: [{"symbol": "RELIANCE", "exchange": "NSE", "mode": 2}, ...]
+
+    Returns:
+        {"status": "success"|"error", ...}
+    """
+    import asyncio
+
+    proxy = _websocket_proxy_instance
+    if proxy is None:
+        return {"status": "error", "message": "WebSocket proxy not running"}
+
+    loop = _find_proxy_loop()
+    if loop is None or loop.is_closed():
+        return {"status": "error", "message": "Cannot find proxy event loop"}
+
+    # Resolve user/broker in this thread (has Flask app context for DB access)
+    try:
+        from database.auth_db import get_first_available_api_key, get_broker_name, verify_api_key
+
+        api_key = get_first_available_api_key()
+        if not api_key:
+            return {"status": "error", "message": "No active API key found — is a broker logged in?"}
+
+        user_id = verify_api_key(api_key)
+        if not user_id:
+            return {"status": "error", "message": "API key verification failed"}
+
+        broker_name = get_broker_name(api_key)
+        if not broker_name:
+            return {"status": "error", "message": "No broker found for API key"}
+    except Exception as e:
+        logger.exception(f"Error resolving broker credentials: {e}")
+        return {"status": "error", "message": str(e)}
+
+    future = asyncio.run_coroutine_threadsafe(
+        proxy.internal_subscribe(symbols, user_id=user_id, broker_name=broker_name, api_key=api_key),
+        loop,
+    )
+    try:
+        return future.result(timeout=30)
+    except Exception as e:
+        logger.exception(f"Error requesting broker subscribe: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+def request_broker_unsubscribe(symbols: list[dict]) -> dict:
+    """Ask the WebSocket proxy to unsubscribe symbols."""
+    proxy = _websocket_proxy_instance
+    if proxy is None:
+        return {"status": "error", "message": "WebSocket proxy not running"}
+
+    loop = _find_proxy_loop()
+    if loop is None or loop.is_closed():
+        return {"status": "error", "message": "Cannot find proxy event loop"}
+
+    import asyncio
+    future = asyncio.run_coroutine_threadsafe(proxy.internal_unsubscribe(symbols), loop)
+    try:
+        return future.result(timeout=10)
+    except Exception as e:
+        logger.exception(f"Error requesting broker unsubscribe: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+_proxy_event_loop = None
+
+
+def _find_proxy_loop():
+    """Find the asyncio event loop that the WebSocket proxy is running on."""
+    global _proxy_event_loop
+    if _proxy_event_loop is not None and not _proxy_event_loop.is_closed():
+        return _proxy_event_loop
+    return None
 
 
 def start_websocket_proxy(app):

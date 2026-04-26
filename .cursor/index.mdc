@@ -1,0 +1,37 @@
+---
+description: OpenAlgo project rules — GitNexus MCP first, safe refactors, index hygiene
+alwaysApply: true
+---
+
+# OpenAlgo — Cursor rules (`index.mdc`)
+
+Canonical GitNexus policy for this repo: **[AGENTS.md](../AGENTS.md)** (between `<!-- gitnexus:start -->` / `<!-- gitnexus:end -->`).
+
+## MCP (GitNexus) — use before bulk search
+
+When exploring or answering **architecture / “where does X flow?”** questions:
+
+1. Call GitNexus MCP tools first (`query` with a short natural-language question, then `context` on the best symbol the index returns).
+2. **Authoritative details** (exact lines, every registration): `read_file` on paths MCP surfaced — not blind find-and-replace across the tree.
+3. If MCP is unavailable or errors, say so once, then fall back to `read_file` / targeted search.
+
+Cursor MCP is configured in user `mcp.json` (stdio `gitnexus mcp`); keep **`cwd`** on this git root and **`/opt/homebrew/bin/gitnexus`** (or your real `which gitnexus`) so the server starts. **`gitnexus serve` on :4747** is optional (HTTP UI / HTTP MCP); it does not replace stdio MCP in Cursor.
+
+## Refactors — impact first
+
+- Before changing a **function / class / method** that other code may call, run GitNexus **`impact`** (same intent as `gitnexus_impact` in AGENTS.md) on the target symbol and respect **HIGH / CRITICAL** risk.
+- Do **not** rename symbols via editor-wide replace; use GitNexus **`rename`** when that tool is available and appropriate.
+
+## Commits / scope
+
+- Before committing non-trivial edits, run **`detect_changes`** (or equivalent GitNexus change-detection MCP) when available, and keep the diff aligned with what impact analysis predicted.
+
+## Index maintenance (local)
+
+- Run **`gitnexus analyze`** / **`gitnexus analyze --force`** from **`openalgo/`** (this directory), **not** the parent folder.
+- Do **not** run **`gitnexus analyze --force`** while **`gitnexus serve`** holds the same `.gitnexus` database (WAL corruption risk). Stop `serve`, analyze, then restart `serve` if needed.
+- Prefer **`gitnexus`** on PATH or absolute path; avoid **`npx gitnexus@latest`** on Node versions that break `npx` (known `node.target` error).
+
+## What this file does **not** duplicate
+
+- **GitNexus CLI / web / eval** monorepo commands (`gitnexus/`, `gitnexus-web/`, `eval/`) belong in the **GitNexus source repo**, not here — do not paste those globs into OpenAlgo rules.

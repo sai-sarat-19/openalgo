@@ -191,6 +191,12 @@ def react_tools():
     return serve_react_app()
 
 
+# Tick data recording (React); REST API lives under /tickdata (tick_data blueprint)
+@react_bp.route("/tick-data")
+def react_tick_data():
+    return serve_react_app()
+
+
 # IV Chart for options implied volatility
 @react_bp.route("/ivchart")
 def react_ivchart():

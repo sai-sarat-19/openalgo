@@ -1,4 +1,6 @@
 import asyncio as aio
+import concurrent.futures
+import copy
 import json
 import os
 import signal
@@ -21,6 +23,11 @@ from utils.logging import get_logger, highlight_url
 from .base_adapter import BaseBrokerWebSocketAdapter
 from .broker_factory import create_broker_adapter
 from .port_check import find_available_port, is_port_in_use
+from .zmq_topic_parser import (
+    normalize_route,
+    normalize_subscription_key,
+    parse_zmq_market_data_topic,
+)
 
 # Initialize logger
 logger = get_logger("websocket_proxy")
@@ -75,6 +82,17 @@ class WebSocketProxy:
         # Prevents sending duplicate LTP updates faster than 50ms
         self.last_message_time: dict[tuple[str, str, int], float] = {}
         self.message_throttle_interval = 0.05  # 50ms minimum between messages
+
+        # MDS offload: run process_market_data on threads so ZMQ recv + WS scheduling stay responsive.
+        # No bounded drop queue — tasks queue on the executor (memory backpressure only).
+        # Tune with MDS_PROCESS_EXECUTOR_WORKERS (default: min(32, cpu+4)).
+        _mds_workers = int(os.getenv("MDS_PROCESS_EXECUTOR_WORKERS", "0"))
+        if _mds_workers <= 0:
+            _mds_workers = min(32, (os.cpu_count() or 4) + 4)
+        self._mds_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=_mds_workers,
+            thread_name_prefix="mds-process",
+        )
 
         # PERFORMANCE OPTIMIZATION 3: Pre-compute mode mappings
         self.MODE_MAP = {"LTP": 1, "QUOTE": 2, "DEPTH": 3}
@@ -227,11 +245,11 @@ class WebSocketProxy:
             # Wait for all connections to close with timeout
             if close_tasks:
                 try:
-                    await asyncio.wait_for(
-                        asyncio.gather(*close_tasks, return_exceptions=True),
+                    await aio.wait_for(
+                        aio.gather(*close_tasks, return_exceptions=True),
                         timeout=2.0,  # 2 second timeout
                     )
-                except asyncio.TimeoutError:
+                except aio.TimeoutError:
                     logger.warning("Timeout waiting for client connections to close")
 
             # Disconnect all broker adapters
@@ -240,6 +258,15 @@ class WebSocketProxy:
                     adapter.disconnect()
                 except Exception as e:
                     logger.exception(f"Error disconnecting adapter for user {user_id}: {e}")
+
+            # Drain MarketDataService offload queue (no intentional drops)
+            if getattr(self, "_mds_executor", None) is not None:
+                try:
+                    self._mds_executor.shutdown(wait=True, cancel_futures=False)
+                except Exception as e:
+                    logger.exception(f"Error shutting down MDS executor: {e}")
+                finally:
+                    self._mds_executor = None
 
             # Close ZeroMQ socket with linger=0 for immediate close
             if hasattr(self, "socket") and self.socket and not self.socket.closed:
@@ -473,7 +500,7 @@ class WebSocketProxy:
                     mode = sub_info.get("mode")
 
                     # OPTIMIZATION: Remove from subscription index
-                    sub_key = (symbol, exchange, mode)
+                    sub_key = normalize_subscription_key(symbol, exchange, mode)
                     should_unsubscribe_from_adapter = False
                     if sub_key in self.subscription_index:
                         self.subscription_index[sub_key].discard(client_id)
@@ -492,9 +519,10 @@ class WebSocketProxy:
                         and user_id in self.broker_adapters
                     ):
                         adapter = self.broker_adapters[user_id]
-                        adapter.unsubscribe(symbol, exchange, mode)
+                        nex, nsym = normalize_route(exchange, symbol)
+                        adapter.unsubscribe(nsym, nex, mode)
                         logger.debug(
-                            f"Last client unsubscribed from {symbol}:{exchange}, unsubscribing from adapter"
+                            f"Last client unsubscribed from {nsym}:{nex}, unsubscribing from adapter"
                         )
                 except json.JSONDecodeError as e:
                     logger.exception(f"Error parsing subscription: {sub_json}, Error: {e}")
@@ -1010,14 +1038,16 @@ class WebSocketProxy:
             if not symbol or not exchange:
                 continue  # Skip invalid symbols
 
-            # Subscribe to market data
-            response = adapter.subscribe(symbol, exchange, mode, depth_level)
+            nex, nsym = normalize_route(exchange, symbol)
+
+            # Subscribe to market data (normalized casing matches ZMQ / tick_config)
+            response = adapter.subscribe(nsym, nex, mode, depth_level)
 
             if response.get("status") == "success":
                 # Store the subscription
                 subscription_info = {
-                    "symbol": symbol,
-                    "exchange": exchange,
+                    "symbol": nsym,
+                    "exchange": nex,
                     "mode": mode,
                     "depth_level": depth_level,
                     "broker": broker_name,
@@ -1029,14 +1059,14 @@ class WebSocketProxy:
                     self.subscriptions[client_id] = {json.dumps(subscription_info)}
 
                 # OPTIMIZATION: Update subscription index for O(1) lookup
-                sub_key = (symbol, exchange, mode)
+                sub_key = normalize_subscription_key(nsym, nex, mode)
                 self.subscription_index[sub_key].add(client_id)
 
                 # Add to successful subscriptions
                 subscription_responses.append(
                     {
-                        "symbol": symbol,
-                        "exchange": exchange,
+                        "symbol": nsym,
+                        "exchange": nex,
                         "status": "success",
                         "mode": mode_str,
                         "depth": response.get("actual_depth", depth_level),
@@ -1048,8 +1078,8 @@ class WebSocketProxy:
                 # Add to failed subscriptions
                 subscription_responses.append(
                     {
-                        "symbol": symbol,
-                        "exchange": exchange,
+                        "symbol": nsym,
+                        "exchange": nex,
                         "status": "error",
                         "message": response.get("message", "Subscription failed"),
                         "broker": broker_name,
@@ -1139,8 +1169,9 @@ class WebSocketProxy:
                     mode = sub.get("mode")
 
                     if symbol and exchange:
+                        nex, nsym = normalize_route(exchange, symbol)
                         # Remove from subscription index and check if we should unsubscribe from adapter
-                        sub_key = (symbol, exchange, mode)
+                        sub_key = normalize_subscription_key(nsym, nex, mode)
                         should_unsubscribe_from_adapter = False
                         if sub_key in self.subscription_index:
                             self.subscription_index[sub_key].discard(client_id)
@@ -1151,16 +1182,16 @@ class WebSocketProxy:
 
                         # Only call adapter.unsubscribe if this was the last client for this symbol
                         if should_unsubscribe_from_adapter:
-                            response = adapter.unsubscribe(symbol, exchange, mode)
+                            response = adapter.unsubscribe(nsym, nex, mode)
                             logger.debug(
-                                f"Last client unsubscribed from {symbol}:{exchange}, unsubscribing from adapter"
+                                f"Last client unsubscribed from {nsym}:{nex}, unsubscribing from adapter"
                             )
 
                             if response.get("status") != "success":
                                 failed_unsubscriptions.append(
                                     {
-                                        "symbol": symbol,
-                                        "exchange": exchange,
+                                        "symbol": nsym,
+                                        "exchange": nex,
                                         "status": "error",
                                         "message": response.get("message", "Unsubscription failed"),
                                         "broker": broker_name,
@@ -1170,8 +1201,8 @@ class WebSocketProxy:
 
                         successful_unsubscriptions.append(
                             {
-                                "symbol": symbol,
-                                "exchange": exchange,
+                                "symbol": nsym,
+                                "exchange": nex,
                                 "status": "success",
                                 "broker": broker_name,
                             }
@@ -1189,8 +1220,10 @@ class WebSocketProxy:
                 if not symbol or not exchange:
                     continue  # Skip invalid symbols
 
+                nex, nsym = normalize_route(exchange, symbol)
+
                 # Remove from subscription index and check if we should unsubscribe from adapter
-                sub_key = (symbol, exchange, mode)
+                sub_key = normalize_subscription_key(nsym, nex, mode)
                 should_unsubscribe_from_adapter = False
                 if sub_key in self.subscription_index:
                     self.subscription_index[sub_key].discard(client_id)
@@ -1206,11 +1239,11 @@ class WebSocketProxy:
                     for sub_json in self.subscriptions[client_id]:
                         try:
                             sub_data = json.loads(sub_json)
-                            if (
-                                sub_data.get("symbol") == symbol
-                                and sub_data.get("exchange") == exchange
-                                and sub_data.get("mode") == mode
-                            ):
+                            s_ex, s_sym = normalize_route(
+                                sub_data.get("exchange") or "",
+                                sub_data.get("symbol") or "",
+                            )
+                            if s_sym == nsym and s_ex == nex and sub_data.get("mode") == mode:
                                 subscriptions_to_remove.append(sub_json)
                         except json.JSONDecodeError:
                             continue
@@ -1220,16 +1253,16 @@ class WebSocketProxy:
 
                 # Only call adapter.unsubscribe if this was the last client for this symbol
                 if should_unsubscribe_from_adapter:
-                    response = adapter.unsubscribe(symbol, exchange, mode)
+                    response = adapter.unsubscribe(nsym, nex, mode)
                     logger.debug(
-                        f"Last client unsubscribed from {symbol}:{exchange}, unsubscribing from adapter"
+                        f"Last client unsubscribed from {nsym}:{nex}, unsubscribing from adapter"
                     )
 
                     if response.get("status") != "success":
                         failed_unsubscriptions.append(
                             {
-                                "symbol": symbol,
-                                "exchange": exchange,
+                                "symbol": nsym,
+                                "exchange": nex,
                                 "status": "error",
                                 "message": response.get("message", "Unsubscription failed"),
                                 "broker": broker_name,
@@ -1239,8 +1272,8 @@ class WebSocketProxy:
 
                 successful_unsubscriptions.append(
                     {
-                        "symbol": symbol,
-                        "exchange": exchange,
+                        "symbol": nsym,
+                        "exchange": nex,
                         "status": "success",
                         "broker": broker_name,
                     }
@@ -1442,6 +1475,51 @@ class WebSocketProxy:
         except Exception as e:
             logger.exception(f"Error clearing auth cache for user {user_id}: {e}")
 
+    @staticmethod
+    def _run_mds_process_worker(mds_data: dict) -> None:
+        """ThreadPool target: sync MarketDataService work off the asyncio loop."""
+        get_market_data_service().process_market_data(mds_data)
+
+    def _schedule_mds_process(self, mds_data: dict) -> None:
+        """
+        Offload process_market_data to the MDS executor (fire-and-forget).
+
+        No intentional drops: if the pool is saturated, tasks queue (memory is the limit).
+        Subscriber callbacks (e.g. tick recorder deque append) already use thread-safe patterns.
+        """
+        executor = getattr(self, "_mds_executor", None)
+        if executor is None:
+            return
+        try:
+            loop = aio.get_running_loop()
+        except RuntimeError:
+            return
+
+        inner = mds_data.get("data")
+        if isinstance(inner, dict):
+            mds_for_thread = {
+                "symbol": mds_data["symbol"],
+                "exchange": mds_data["exchange"],
+                "mode": mds_data["mode"],
+                "data": copy.copy(inner),
+            }
+        else:
+            mds_for_thread = copy.copy(mds_data)
+
+        fut = loop.run_in_executor(
+            executor,
+            WebSocketProxy._run_mds_process_worker,
+            mds_for_thread,
+        )
+
+        def _mds_done(f: aio.Future) -> None:
+            try:
+                f.result()
+            except Exception as e:
+                logger.exception(f"MarketDataService executor task failed: {e}")
+
+        fut.add_done_callback(_mds_done)
+
     async def zmq_listener(self):
         """
         OPTIMIZED: Listen for messages from broker adapters via ZeroMQ and forward to clients
@@ -1498,47 +1576,24 @@ class WebSocketProxy:
 
                 market_data = json.loads(data_str)
 
-                # Extract topic components from ZMQ topic string.
-                # All adapters publish: EXCHANGE_SYMBOL_MODE
-                # Mode (LTP/QUOTE/DEPTH) is always the LAST segment.
-                # Exchange is the first segment (NSE, BSE, NFO, MCX, CRYPTO, …)
-                #   except NSE_INDEX / BSE_INDEX which span two segments.
-                # Symbol is everything between exchange and mode — may contain
-                # underscores for crypto spot pairs (e.g. CRYPTO_SOL_INR_LTP).
-                parts = topic_str.split("_")
-
-                if len(parts) < 3:
+                # Centralized topic parse + normalized exchange/symbol (tick_config / MDS alignment)
+                parsed = parse_zmq_market_data_topic(topic_str)
+                if not parsed:
                     logger.warning(f"Invalid topic format: {topic_str}")
                     continue
 
                 broker_name = "unknown"
+                symbol = parsed.symbol
+                exchange = parsed.exchange
 
-                # Mode is always the last segment
-                mode_str = parts[-1]
-                remaining = parts[:-1]  # everything except mode
-
-                # Detect NSE_INDEX / BSE_INDEX exchange prefix (two segments)
-                if len(remaining) >= 2 and remaining[0] in ("NSE", "BSE") and remaining[1] == "INDEX":
-                    exchange = f"{remaining[0]}_{remaining[1]}"
-                    symbol = "_".join(remaining[2:])
-                else:
-                    exchange = remaining[0]
-                    symbol = "_".join(remaining[1:])
-
-                if not symbol:
-                    logger.warning(f"Invalid topic format (no symbol): {topic_str}")
-                    continue
-
-                # OPTIMIZATION: Use pre-computed mode map
-                mode = self.MODE_MAP.get(mode_str)
-
+                mode = self.MODE_MAP.get(parsed.mode_str)
                 if not mode:
-                    logger.warning(f"Invalid mode in topic: {mode_str}")
+                    logger.warning(f"Invalid mode in topic: {parsed.mode_str} ({topic_str})")
                     continue
 
                 # OPTIMIZATION: Message throttling for high-frequency updates
                 # Skip if we sent the same message too recently (reduces CPU on fast updates)
-                sub_key = (symbol, exchange, mode)
+                sub_key = normalize_subscription_key(symbol, exchange, mode)
                 current_time = time.time()
 
                 # Only throttle LTP mode (mode 1), not Quote/Depth
@@ -1549,20 +1604,15 @@ class WebSocketProxy:
                     self.last_message_time[sub_key] = current_time
 
                 # Feed market data to MarketDataService for backend consumers
-                # (sandbox execution engine, position MTM, RMS, etc.)
-                # This runs regardless of whether WebSocket clients are subscribed
-                try:
-                    mds_data = {
-                        "symbol": symbol,
-                        "exchange": exchange,
-                        "mode": mode,
-                        "data": market_data,
-                    }
-                    market_data_service = get_market_data_service()
-                    market_data_service.process_market_data(mds_data)
-                except Exception as mds_error:
-                    # Don't block WebSocket delivery if MarketDataService has issues
-                    logger.debug(f"MarketDataService processing error: {mds_error}")
+                # (sandbox execution engine, tick recorder, RMS, etc.) on a thread pool
+                # so this hot path never blocks on validation + cache + subscriber callbacks.
+                mds_data = {
+                    "symbol": symbol,
+                    "exchange": exchange,
+                    "mode": mode,
+                    "data": market_data,
+                }
+                self._schedule_mds_process(mds_data)
 
                 # OPTIMIZATION 2: O(1) lookup using subscription index
                 # Higher modes include all lower-mode data (Depth > Quote > LTP),
@@ -1570,7 +1620,8 @@ class WebSocketProxy:
                 # Maps client_id -> the mode they subscribed to (for correct message tagging)
                 all_client_modes = {}
                 for m in range(1, mode + 1):
-                    for cid in self.subscription_index.get((symbol, exchange, m), set()):
+                    sk = normalize_subscription_key(symbol, exchange, m)
+                    for cid in self.subscription_index.get(sk, set()):
                         all_client_modes[cid] = m
 
                 if not all_client_modes:
@@ -1623,6 +1674,103 @@ class WebSocketProxy:
                 logger.exception(f"Error in ZeroMQ listener: {e}")
                 # Continue running despite errors
                 await aio.sleep(1)
+
+
+    # ──────────────────────────────────────────────────────────────────
+    # Internal broker subscription (for tick recording without a WS client)
+    # ──────────────────────────────────────────────────────────────────
+
+    INTERNAL_CLIENT_ID = "__tick_recorder__"
+
+    async def internal_subscribe(
+        self, symbols: list[dict],
+        user_id: str = None, broker_name: str = None, api_key: str = None,
+    ) -> dict:
+        """
+        Subscribe symbols through the broker adapter without a real WebSocket
+        client.  Used by TickDataService so ticks flow through
+        ZMQ → zmq_listener → MarketDataService even when no browser is open.
+
+        Args:
+            symbols: list of {"symbol": str, "exchange": str, "mode": int}
+            user_id: pre-resolved user ID (from Flask context)
+            broker_name: pre-resolved broker name (from Flask context)
+            api_key: pre-resolved API key (from Flask context)
+
+        Returns:
+            {"status": "success"|"error", "message": str, "subscribed": int}
+        """
+        try:
+            if not user_id or not broker_name:
+                return {"status": "error", "message": "user_id and broker_name are required"}
+
+            # Create / reuse broker adapter for this user
+            if user_id not in self.broker_adapters:
+                adapter = create_broker_adapter(broker_name)
+                if not adapter:
+                    return {"status": "error", "message": f"Failed to create adapter for {broker_name}"}
+
+                init_result = adapter.initialize(broker_name, user_id)
+                is_init_error = (
+                    (init_result and init_result.get("status") == "error")
+                    or (init_result and init_result.get("success") is False)
+                )
+                if is_init_error:
+                    msg = init_result.get("message", init_result.get("error", "init failed"))
+                    return {"status": "error", "message": msg}
+
+                conn_result = adapter.connect()
+                is_conn_error = (
+                    (conn_result and conn_result.get("status") == "error")
+                    or (conn_result and conn_result.get("success") is False)
+                )
+                if is_conn_error:
+                    msg = conn_result.get("message", conn_result.get("error", "connect failed"))
+                    return {"status": "error", "message": msg}
+
+                self.broker_adapters[user_id] = adapter
+                self.user_broker_mapping[user_id] = broker_name
+                logger.info(f"Internal: created {broker_name} adapter for user {user_id}")
+
+            adapter = self.broker_adapters[user_id]
+            subscribed = 0
+
+            for sym_info in symbols:
+                symbol = sym_info.get("symbol")
+                exchange = sym_info.get("exchange")
+                mode = sym_info.get("mode", 2)
+                if not symbol or not exchange:
+                    continue
+                resp = adapter.subscribe(symbol, exchange, mode)
+                if resp and resp.get("status") == "success":
+                    subscribed += 1
+                else:
+                    logger.warning(
+                        f"Internal subscribe failed for {exchange}:{symbol}: "
+                        f"{resp.get('message', resp) if resp else 'no response'}"
+                    )
+
+            logger.info(f"Internal subscribe: {subscribed}/{len(symbols)} symbols subscribed")
+            return {"status": "success", "message": f"Subscribed {subscribed} symbols", "subscribed": subscribed}
+
+        except Exception as e:
+            logger.exception(f"Error in internal_subscribe: {e}")
+            return {"status": "error", "message": str(e)}
+
+    async def internal_unsubscribe(self, symbols: list[dict]) -> dict:
+        """Unsubscribe symbols that were internally subscribed."""
+        try:
+            for user_id, adapter in self.broker_adapters.items():
+                for sym_info in symbols:
+                    symbol = sym_info.get("symbol")
+                    exchange = sym_info.get("exchange")
+                    mode = sym_info.get("mode", 2)
+                    if symbol and exchange:
+                        adapter.unsubscribe(symbol, exchange, mode)
+            return {"status": "success"}
+        except Exception as e:
+            logger.exception(f"Error in internal_unsubscribe: {e}")
+            return {"status": "error", "message": str(e)}
 
 
 # Entry point for running the server standalone
